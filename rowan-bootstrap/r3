@@ -1,0 +1,90 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+WORK="$HOME/rowan-install"
+ARCHIVE="$WORK/rowan-mobile-payload.tar.gz"
+UBUNTU="$WORK/ubuntu-base-24.04.5-base-arm64.tar.gz"
+PATCH="$WORK/rowan-gateway-recovery.patch"
+
+UBUNTU_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz"
+PATCH_URL="https://raw.githubusercontent.com/jiujiujiunine/-/main/rowan-bootstrap/rowan-gateway-recovery.patch"
+
+UBUNTU_SHA="a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
+ROWAN_SHA="791bc09907071ff8187b284974f3bbd8b6129f1514cec440a5dd112b8a07d5d3"
+
+mkdir -p "$WORK"
+cd "$WORK"
+
+echo "[resume 3/8] Recheck Rowan payload"
+echo "$ROWAN_SHA  $ARCHIVE" | sha256sum -c -
+
+echo "[resume 4/8] Download official Ubuntu Base 24.04.5 ARM64"
+curl -fL --retry 20 --retry-delay 2 --connect-timeout 10 -C - "$UBUNTU_URL" -o "$UBUNTU"
+echo "$UBUNTU_SHA  $UBUNTU" | sha256sum -c -
+
+echo "[resume 4/8] Download Orbis/StillerBrain recovery patch"
+curl -fL --retry 20 --retry-delay 2 --connect-timeout 10 "$PATCH_URL" -o "$PATCH"
+test -s "$PATCH"
+
+echo "[resume 4/8] Install Ubuntu from local archive"
+if proot-distro login ubuntu -- true >/dev/null 2>&1; then
+  echo "Ubuntu already usable, reusing it."
+else
+  proot-distro remove ubuntu >/dev/null 2>&1 || true
+  proot-distro install "$UBUNTU" --name ubuntu --architecture aarch64
+fi
+
+echo "[resume 5/8] Extract Rowan into Ubuntu"
+proot-distro login ubuntu --bind "$ARCHIVE:/tmp/rowan-mobile-payload.tar.gz" --bind "$PATCH:/tmp/rowan-gateway-recovery.patch" -- bash -lc '
+set -euo pipefail
+rm -rf /root/rowan.new
+mkdir -p /root/rowan.new
+tar -xzf /tmp/rowan-mobile-payload.tar.gz -C /root/rowan.new
+rm -rf /root/rowan.previous
+if [ -d /root/rowan ]; then mv /root/rowan /root/rowan.previous; fi
+mv /root/rowan.new /root/rowan
+chmod +x /root/rowan/mobile-scripts/*.sh /root/rowan/mobile-scripts/10-rowan-boot
+mkdir -p /etc/apt/apt.conf.d
+printf '''Acquire::Retries "5";\n''' > /etc/apt/apt.conf.d/80-rowan-retries
+/root/rowan/mobile-scripts/02_ubuntu_bootstrap.sh
+cd /root/rowan/rowan-brain
+cp server.mjs server.mjs.payload-original.bak
+git apply --unidiff-zero --check /tmp/rowan-gateway-recovery.patch
+git apply --unidiff-zero /tmp/rowan-gateway-recovery.patch
+node --check server.mjs
+'
+
+echo "[resume 6/8] Configure Termux boot + wake lock"
+mkdir -p "$HOME/.termux/boot"
+cat > "$HOME/.termux/boot/10-rowan-boot" <<'BOOT'
+#!/data/data/com.termux/files/usr/bin/bash
+termux-wake-lock || true
+proot-distro login ubuntu -- bash -lc 'nohup /root/rowan/mobile-scripts/03_start_rowan.sh >>/root/rowan/rowan-mobile.log 2>&1 </dev/null &' >/dev/null 2>&1
+BOOT
+chmod +x "$HOME/.termux/boot/10-rowan-boot"
+termux-wake-lock || true
+
+echo "[resume 7/8] One-time Rowan SIWC login"
+proot-distro login ubuntu -- bash -lc 'DEBIAN_FRONTEND=noninteractive apt-get install -y python3-cryptography >/dev/null'
+proot-distro login ubuntu -- bash -lc '
+set -euo pipefail
+export ROWAN_SIWC_ROOT=/root/rowan/rowan-brain/mobile_siwc
+cd "$ROWAN_SIWC_ROOT"
+python3 setup_oauth_mobile.py
+'
+
+echo "[resume 8/8] Start Rowan Mobile and verify 4399"
+proot-distro login ubuntu -- bash -lc '
+pkill -f "node server.mjs" 2>/dev/null || true
+nohup /root/rowan/mobile-scripts/03_start_rowan.sh >>/root/rowan/rowan-mobile.log 2>&1 </dev/null &
+'
+sleep 8
+if curl -fsS -H 'Authorization: Bearer rowan-local-body' http://127.0.0.1:4399/v1/models > "$WORK/models.json"; then
+  echo
+  echo "ROWAN_MOBILE_4399_READY"
+  cat "$WORK/models.json"
+else
+  echo "ROWAN_MOBILE_4399_FAILED"
+  proot-distro login ubuntu -- bash -lc 'tail -n 120 /root/rowan/rowan-mobile.log || true'
+  exit 2
+fi
