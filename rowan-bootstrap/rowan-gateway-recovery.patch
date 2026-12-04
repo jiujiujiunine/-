@@ -1,0 +1,334 @@
+diff --git a/server.mjs b/server.mjs
+index 38942b2..f7e76e2 100644
+--- a/server.mjs
++++ b/server.mjs
+@@ -3 +3 @@ import { readFileSync, writeFileSync } from "node:fs";
+-import { timingSafeEqual } from "node:crypto";
++import { timingSafeEqual, randomBytes } from "node:crypto";
+@@ -16 +16 @@ const PORT = Number(process.env.ROWAN_CHAT_PORT || 4399);
+-const MAX_BODY = 256 * 1024;
++const MAX_BODY = 2 * 1024 * 1024;
+@@ -26,0 +27,151 @@ const queues = new Map();
++// Orbis/StillerBrain gateway-recovery control plane.
++// Protocol copied from AZHi-xinxin/StillerBrain docs/GATEWAY-RECOVERY.md and
++// rikkahub_gateway/server.py. This Rowan adapter is deliberately conservative:
++// it reports an active lane as busy and only reports gateway_lane_idle after
++// the matching model request has fully settled.
++const activeGatewayTurns = new Map();
++const retiredGatewayTurns = new Map();
++const gatewayThreadSessions = new Map();
++const gatewayThreadGenerations = new Map();
++
++function gatewayTurnKey(model, threadId, requestId) {
++  return [String(model || ""), String(threadId || ""), String(requestId || "")].join("\u0000");
++}
++
++function pruneRetiredGatewayTurns() {
++  const now = Date.now();
++  for (const [key, expiresAt] of retiredGatewayTurns) {
++    if (expiresAt <= now) retiredGatewayTurns.delete(key);
++  }
++}
++
++function validStThreadId(value) {
++  return /^[A-Za-z0-9_.:/@-]{1,256}$/.test(String(value || ""));
++}
++
++function validStRequestId(value) {
++  return /^[0-9a-f]{32}$/.test(String(value || ""));
++}
++
++function validStChallenge(value) {
++  return /^[0-9a-f]{32}$/.test(String(value || ""));
++}
++
++function printableModel(value) {
++  const model = String(value || "");
++  return Boolean(model.trim()) && ![...model].some(ch => {
++    const code = ch.charCodeAt(0);
++    return code < 32 || code === 127;
++  });
++}
++
++function gatewayControlError(res, status, code) {
++  return openaiJson(res, status, { error: { message: code, type: "invalid_request_error", param: null, code } });
++}
++
++function gatewayBindingEqual(left, right) {
++  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
++  return left.session_id === right.session_id
++    && left.generation === right.generation
++    && left.revision === right.revision
++    && left.batch_id === right.batch_id;
++}
++
++function gatewayBindingValid(value) {
++  return value && typeof value === "object" && !Array.isArray(value)
++    && Object.keys(value).sort().join(",") === "batch_id,generation,revision,session_id"
++    && /^[0-9a-f]{32}$/.test(String(value.session_id || ""))
++    && Number.isInteger(value.generation) && value.generation >= 1
++    && Number.isInteger(value.revision) && value.revision >= 0
++    && (value.batch_id === null || /^[0-9a-f]{64}$/.test(String(value.batch_id || "")));
++}
++
++function retireGatewayTurn(token) {
++  if (!token) return;
++  const current = activeGatewayTurns.get(token.threadId);
++  if (current === token) activeGatewayTurns.delete(token.threadId);
++  pruneRetiredGatewayTurns();
++  retiredGatewayTurns.set(
++    gatewayTurnKey(token.model, token.threadId, token.requestId),
++    Date.now() + 10 * 60 * 1000
++  );
++}
++
++function beginGatewayTurn(req, model) {
++  const threadId = String(req.headers["x-st-thread-id"] || "");
++  const requestId = String(req.headers["x-st-request-id"] || "");
++  if (!validStThreadId(threadId) || !validStRequestId(requestId)) return null;
++
++  const previous = activeGatewayTurns.get(threadId);
++  if (previous && previous.requestId !== requestId && previous.state !== "generating") {
++    retireGatewayTurn(previous);
++  }
++
++  const generation = (gatewayThreadGenerations.get(threadId) || 0) + 1;
++  gatewayThreadGenerations.set(threadId, generation);
++  let sessionId = gatewayThreadSessions.get(threadId);
++  if (!sessionId) {
++    sessionId = randomBytes(16).toString("hex");
++    gatewayThreadSessions.set(threadId, sessionId);
++  }
++
++  const token = {
++    threadId,
++    requestId,
++    model: String(model || "rowan"),
++    generationDone: false,
++    responseDone: false,
++    state: "generating",
++    canStop: false,
++    binding: {
++      session_id: sessionId,
++      generation,
++      revision: 0,
++      batch_id: null,
++    },
++  };
++  activeGatewayTurns.set(threadId, token);
++  return token;
++}
++
++function markGatewayTurnResult(token, hasToolCalls) {
++  if (!token) return;
++  token.generationDone = true;
++  if (hasToolCalls) {
++    token.state = "waiting_tool_results";
++    token.canStop = true;
++  }
++  maybeReleaseGatewayTurn(token);
++}
++
++function failGatewayTurn(token) {
++  if (!token) return;
++  token.generationDone = true;
++  token.responseDone = true;
++  retireGatewayTurn(token);
++}
++
++function maybeReleaseGatewayTurn(token) {
++  if (!token || !token.generationDone || !token.responseDone) return;
++  if (token.state === "waiting_tool_results" || token.state === "cleanup_pending") return;
++  retireGatewayTurn(token);
++}
++
++function bindGatewayTurnResponse(res, token) {
++  if (!token) return;
++  const done = () => {
++    token.responseDone = true;
++    maybeReleaseGatewayTurn(token);
++  };
++  res.once("finish", done);
++  res.once("close", done);
++}
++
++function gatewayResponseHeaders(token) {
++  if (!token) return {};
++  return {
++    "x-st-turn-control": "st-turn-control/1",
++    "x-st-request-id": token.requestId,
++  };
++}
++
+@@ -112 +263 @@ const OPENAI_CORS = {
+-  "access-control-allow-headers": "authorization,content-type,x-rowan-session-id",
++  "access-control-allow-headers": "authorization,content-type,x-rowan-session-id,x-st-thread-id,x-st-request-id,x-st-client-id",
+@@ -116 +267 @@ const OPENAI_CORS = {
+-function openaiJson(res, status, body) {
++function openaiJson(res, status, body, extraHeaders = {}) {
+@@ -123,0 +275 @@ function openaiJson(res, status, body) {
++    ...extraHeaders,
+@@ -391,0 +544,122 @@ const server = http.createServer(async (req, res) => {
++    if (req.method === "POST" && url.pathname === "/v1/turns/thread-status") {
++      if (!modelApiAuthorized(req)) return gatewayControlError(res, 401, "unauthorized");
++      const body = await readJson(req);
++      const threadId = String(req.headers["x-st-thread-id"] || "");
++      const keys = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body).sort() : [];
++      const model = body?.model;
++      const challenge = body?.challenge;
++      const invalid = keys.join(",") !== "challenge,model"
++        || !validStThreadId(threadId)
++        || !printableModel(model)
++        || !validStChallenge(challenge)
++        || req.headers["x-session-id"] != null
++        || req.headers["x-st-request-id"] != null;
++      if (invalid) return gatewayControlError(res, 400, "invalid_thread_status_request");
++
++      const base = {
++        protocol: "st-thread-recovery/1",
++        model: String(model),
++        thread_id: threadId,
++        challenge: String(challenge),
++        state: "busy",
++        can_stop: false,
++        external_tool_status: "unknown",
++      };
++      const active = [...activeGatewayTurns.values()];
++      if (active.length === 0) return openaiJson(res, 200, { ...base, state: "gateway_lane_idle" });
++      const owned = activeGatewayTurns.get(threadId);
++      if (owned && owned.model === String(model)) {
++        return openaiJson(res, 200, {
++          ...base,
++          state: "owned_busy",
++          request_id: owned.requestId,
++          binding: owned.binding,
++          turn_state: owned.state,
++          can_stop: owned.canStop,
++        });
++      }
++      return openaiJson(res, 200, base);
++    }
++
++    if (req.method === "POST" && url.pathname === "/v1/turns/status") {
++      if (!modelApiAuthorized(req)) return gatewayControlError(res, 401, "unauthorized");
++      const body = await readJson(req);
++      const threadId = String(req.headers["x-st-thread-id"] || "");
++      const keys = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body).sort() : [];
++      const model = body?.model;
++      const requestId = body?.request_id;
++      const invalid = keys.join(",") !== "model,request_id"
++        || !validStThreadId(threadId)
++        || !printableModel(model)
++        || !validStRequestId(requestId)
++        || req.headers["x-session-id"] != null;
++      if (invalid) return gatewayControlError(res, 400, "invalid_turn_control_request");
++
++      const base = {
++        protocol: "st-turn-control/1",
++        state: "not_current",
++        can_stop: false,
++        external_tool_status: "unknown",
++      };
++      const active = activeGatewayTurns.get(threadId);
++      if (active && active.model === String(model) && active.requestId === String(requestId)) {
++        return openaiJson(res, 200, {
++          ...base,
++          state: active.state,
++          binding: active.binding,
++          can_stop: active.canStop,
++        });
++      }
++      return openaiJson(res, 200, base);
++    }
++
++    if (req.method === "POST" && (url.pathname === "/v1/turns/stop" || url.pathname === "/v1/turns/finish")) {
++      if (!modelApiAuthorized(req)) return gatewayControlError(res, 401, "unauthorized");
++      const body = await readJson(req);
++      const threadId = String(req.headers["x-st-thread-id"] || "");
++      const model = body?.model;
++      const requestId = body?.request_id;
++      const isFinish = url.pathname.endsWith("/finish");
++      const expectedKeys = isFinish
++        ? "binding,model,request_id,terminal_reason"
++        : "binding,model,request_id";
++      const keys = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body).sort().join(",") : "";
++      const invalid = keys !== expectedKeys
++        || !validStThreadId(threadId)
++        || !printableModel(model)
++        || !validStRequestId(requestId)
++        || !gatewayBindingValid(body?.binding)
++        || (isFinish && !["failed", "cancelled", "budget_exhausted"].includes(body?.terminal_reason))
++        || req.headers["x-session-id"] != null;
++      if (invalid) return gatewayControlError(res, 400, "invalid_turn_control_request");
++
++      pruneRetiredGatewayTurns();
++      const key = gatewayTurnKey(model, threadId, requestId);
++      if (retiredGatewayTurns.has(key)) {
++        return openaiJson(res, 200, {
++          protocol: "st-turn-control/1",
++          state: "retired",
++          can_stop: false,
++          external_tool_status: "unknown",
++        });
++      }
++
++      const active = activeGatewayTurns.get(threadId);
++      if (!active || active.model !== String(model) || active.requestId !== String(requestId)) {
++        return gatewayControlError(res, 409, "turn_control_binding_mismatch");
++      }
++      if (!gatewayBindingEqual(active.binding, body.binding)) {
++        return gatewayControlError(res, 409, "turn_control_binding_mismatch");
++      }
++      if (!active.canStop || active.state === "generating") {
++        return gatewayControlError(res, 409, "turn_control_not_delivered");
++      }
++      retireGatewayTurn(active);
++      return openaiJson(res, 200, {
++        protocol: "st-turn-control/1",
++        state: "retired",
++        can_stop: false,
++        external_tool_status: "unknown",
++      });
++    }
++
+@@ -417,0 +692,2 @@ const server = http.createServer(async (req, res) => {
++      const gatewayTurn = beginGatewayTurn(req, body?.model || "rowan");
++      bindGatewayTurnResponse(res, gatewayTurn);
+@@ -470,11 +746,17 @@ const server = http.createServer(async (req, res) => {
+-      const result = useExternalToolAdapter
+-        ? await enqueue(sessionId, () => runOperitOpenAICompletion({ body, sessionId }))
+-        : (isPocket && !isPocketChatTurn)
+-          ? await enqueue("pocket-aux", () => runOperitOpenAICompletion({
+-              body,
+-              sessionId:"pocket-aux",
+-              source:"rowan-pocket-aux",
+-              useRowanContext:false,
+-              recordTurn:false,
+-            }))
+-          : await enqueue(sessionId, () => chatOnce(sessionId, userText, { source: modelApiSource(req) }));
++      let result;
++      try {
++        result = useExternalToolAdapter
++          ? await enqueue(sessionId, () => runOperitOpenAICompletion({ body, sessionId }))
++          : (isPocket && !isPocketChatTurn)
++            ? await enqueue("pocket-aux", () => runOperitOpenAICompletion({
++                body,
++                sessionId:"pocket-aux",
++                source:"rowan-pocket-aux",
++                useRowanContext:false,
++                recordTurn:false,
++              }))
++            : await enqueue(sessionId, () => chatOnce(sessionId, userText, { source: modelApiSource(req) }));
++      } catch (error) {
++        failGatewayTurn(gatewayTurn);
++        throw error;
++      }
+@@ -486,0 +769 @@ const server = http.createServer(async (req, res) => {
++      markGatewayTurnResult(gatewayTurn, toolCalls.length > 0);
+@@ -494,0 +778 @@ const server = http.createServer(async (req, res) => {
++          ...gatewayResponseHeaders(gatewayTurn),
+@@ -547 +831 @@ const server = http.createServer(async (req, res) => {
+-      });
++      }, gatewayResponseHeaders(gatewayTurn));
+
+[executed on device: LAPTOP-P4O3GKTI (8b49201c-dd69-4358-9036-e7768f2c027c)]
